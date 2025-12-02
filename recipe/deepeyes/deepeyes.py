@@ -16,6 +16,7 @@ import logging
 import os
 import random
 import re
+import json
 
 import requests
 from openai import OpenAI
@@ -188,6 +189,171 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
     - Format reward (0.2 weight): Whether the output follows expected format
     - Tool reward (1.2 weight): Whether tools were used when answer is correct
     """
+    
+    pred_json = None
+    gt_json = None
+    try:
+        pred_json = json.loads(solution_str)
+    except Exception:
+        pass
+    try:
+        gt_json = json.loads(ground_truth)
+    except Exception:
+        pass
+
+    if pred_json is not None and gt_json is not None:
+        def _lev(a: str, b: str) -> int:
+            if a == b:
+                return 0
+            if len(a) == 0:
+                return len(b)
+            if len(b) == 0:
+                return len(a)
+            m = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+            for i in range(len(a) + 1):
+                m[i][0] = i
+            for j in range(len(b) + 1):
+                m[0][j] = j
+            for i in range(1, len(a) + 1):
+                ca = a[i - 1]
+                for j in range(1, len(b) + 1):
+                    cb = b[j - 1]
+                    cost = 0 if ca == cb else 1
+                    m[i][j] = min(m[i - 1][j] + 1, m[i][j - 1] + 1, m[i - 1][j - 1] + cost)
+            return m[-1][-1]
+
+        def _val_sim(x, y) -> float:
+            if x is None or y is None:
+                return 0.0
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                denom = max(abs(x), abs(y), 1.0)
+                diff = abs(x - y) / denom
+                return max(0.0, 1.0 - min(1.0, diff))
+            sx = str(x)
+            sy = str(y)
+            d = _lev(sx, sy)
+            mlen = max(len(sx), len(sy), 1)
+            return max(0.0, 1.0 - d / mlen)
+
+        def _canon(o) -> str:
+            try:
+                return json.dumps(o, ensure_ascii=False, sort_keys=True)
+            except Exception:
+                return str(o)
+
+        def _lcs(a_seq: list[str], b_seq: list[str]) -> int:
+            n = len(a_seq)
+            m = len(b_seq)
+            dp = [[0] * (m + 1) for _ in range(n + 1)]
+            for i in range(1, n + 1):
+                ai = a_seq[i - 1]
+                for j in range(1, m + 1):
+                    bj = b_seq[j - 1]
+                    if ai == bj:
+                        dp[i][j] = dp[i - 1][j - 1] + 1
+                    else:
+                        dp[i][j] = dp[i - 1][j] if dp[i - 1][j] >= dp[i][j - 1] else dp[i][j - 1]
+            return dp[n][m]
+
+        def _flatten(obj, path=()):
+            if isinstance(obj, dict):
+                out = []
+                for k, v in obj.items():
+                    out.extend(_flatten(v, path + (str(k),)))
+                return out
+            if isinstance(obj, list):
+                out = []
+                for i, v in enumerate(obj):
+                    out.extend(_flatten(v, path + (f"[{i}]",)))
+                return out
+            return [(path, obj)]
+
+        def _dict_keys(obj, path=(), store=None):
+            if store is None:
+                store = {}
+            if isinstance(obj, dict):
+                store[path] = set(map(str, obj.keys()))
+                for k, v in obj.items():
+                    _dict_keys(v, path + (str(k),), store)
+            elif isinstance(obj, list):
+                for i, v in enumerate(obj):
+                    _dict_keys(v, path + (f"[{i}]",), store)
+            return store
+
+        def _list_items(obj, path=(), store=None):
+            if store is None:
+                store = {}
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    _list_items(v, path + (str(k),), store)
+            elif isinstance(obj, list):
+                store[path] = [_canon(v) for v in obj]
+                for i, v in enumerate(obj):
+                    _list_items(v, path + (f"[{i}]",), store)
+            return store
+
+        weights = {"content": 0.6, "order": 0.3, "keys": 0.1}
+        if extra_info and isinstance(extra_info, dict):
+            w = extra_info.get("json_eval_weights")
+            if isinstance(w, dict):
+                for k in list(weights.keys()):
+                    if k in w:
+                        try:
+                            weights[k] = float(w[k])
+                        except Exception:
+                            pass
+
+        pred_leaves = dict(_flatten(pred_json))
+        gt_leaves = dict(_flatten(gt_json))
+        all_paths = set(pred_leaves.keys()) | set(gt_leaves.keys())
+        if not all_paths:
+            content_score = 1.0
+        else:
+            sims = []
+            for p in all_paths:
+                sims.append(_val_sim(pred_leaves.get(p), gt_leaves.get(p)))
+            content_score = sum(sims) / len(sims)
+
+        pred_dict = _dict_keys(pred_json)
+        gt_dict = _dict_keys(gt_json)
+        dict_paths = set(pred_dict.keys()) & set(gt_dict.keys())
+        if not dict_paths:
+            key_score = 1.0
+        else:
+            num = 0.0
+            den = 0.0
+            for p in dict_paths:
+                a = pred_dict[p]
+                b = gt_dict[p]
+                inter = len(a & b)
+                union = len(a | b)
+                if union == 0:
+                    num += 1.0
+                    den += 1.0
+                else:
+                    num += inter / union
+                    den += 1.0
+            key_score = num / den if den > 0 else 1.0
+
+        pred_lists = _list_items(pred_json)
+        gt_lists = _list_items(gt_json)
+        list_paths = set(pred_lists.keys()) & set(gt_lists.keys())
+        if not list_paths:
+            order_score = 1.0
+        else:
+            total = 0.0
+            weight_sum = 0.0
+            for p in list_paths:
+                a = pred_lists[p]
+                b = gt_lists[p]
+                l = _lcs(a, b)
+                wlen = max(len(b), 1)
+                total += l / wlen
+                weight_sum += 1.0
+            order_score = total / weight_sum if weight_sum > 0 else 1.0
+
+        final = weights["content"] * content_score + weights["order"] * order_score + weights["keys"] * key_score
+        return float(max(0.0, min(1.0, final)))
 
     # Initialize tracking variables
     is_format_error = False
@@ -293,7 +459,7 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
         f"[Model's Answer]: {answer_text}\n"
         f"[Your Judgement]:"
     )
-
+    logger.debug(f" [DEBUG] Judge prompt: {user_prompt}")
     try:
         chat_response = client.chat.completions.create(
             model=model_name,
@@ -311,7 +477,7 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
     except Exception as e:
         logger.warning(f" [WARNING] Chat completion request failed: {e}")
         return 0.0
-
+    
     # Parse LLM judge response
     if re.search(r"\bCORRECT\b", response, re.IGNORECASE):
         acc_reward = 1.0
@@ -378,6 +544,18 @@ if __name__ == "__main__":
     print(f"Score: {score}")
     time_end = time.time()
     print(f"Time: {time_end - time_start}")
+
+    # JSON evaluation examples
+    json_pred = '{"items":[{"category":"Text","text":"abc"},{"category":"Table","text":"<table>"}],"meta":{"page":1}}'
+    json_gt = '{"items":[{"category":"Text","text":"abc"},{"category":"Table","text":"<table>"}],"meta":{"page":1}}'
+    s_json_1 = compute_score("json_eval", json_pred, json_gt, None)
+    print("JSON case1", s_json_1)
+    json_pred2 = '{"items":[{"category":"Table","text":"<table>"},{"category":"Text","text":"abc"}],"meta":{"page":1}}'
+    s_json_2 = compute_score("json_eval", json_pred2, json_gt, None)
+    print("JSON case2", s_json_2)
+    json_pred3 = '{"items":[{"category":"Text","text":"abx"},{"category":"Table","text":"<tab>"}],"meta":{"page":2}}'
+    s_json_3 = compute_score("json_eval", json_pred3, json_gt, None)
+    print("JSON case3", s_json_3)
 
     # Test case 2: Problematic case mentioned by user
     problematic_solution = """<tool_call>
