@@ -121,14 +121,6 @@ class CriticWorker(Worker, DistProfilerExtension):
         self.flops_counter = FlopsCounter(self.model_config.hf_config)
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def init_model(self):
-        self._build_engine()
-        self.engine.initialize()
-
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_loss_fn(self, loss_fn):
-        self.loss_fn = loss_fn
-
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="critic"))
     @DistProfiler.annotate(color="blue", role="critic_compute_values")
     def compute_values(self, data: DataProto):

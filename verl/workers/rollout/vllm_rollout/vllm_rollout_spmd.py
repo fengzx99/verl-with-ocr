@@ -315,9 +315,6 @@ class vLLMRollout(BaseRollout):
         attention_mask = prompts.batch["attention_mask"]
         position_ids = prompts.batch["position_ids"]
 
-        # used to construct attention_mask
-        eos_token_id = prompts.meta_info["eos_token_id"]
-
         batch_size = idx.size(0)
 
         non_tensor_batch = prompts.non_tensor_batch
