@@ -459,7 +459,7 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
         f"[Model's Answer]: {answer_text}\n"
         f"[Your Judgement]:"
     )
-    logger.debug(f" [DEBUG] Judge prompt: {user_prompt}")
+
     try:
         chat_response = client.chat.completions.create(
             model=model_name,
@@ -477,7 +477,7 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
     except Exception as e:
         logger.warning(f" [WARNING] Chat completion request failed: {e}")
         return 0.0
-    
+
     # Parse LLM judge response
     if re.search(r"\bCORRECT\b", response, re.IGNORECASE):
         acc_reward = 1.0

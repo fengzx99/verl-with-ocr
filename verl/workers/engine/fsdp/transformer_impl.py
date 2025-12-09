@@ -743,6 +743,8 @@ class FSDPEngineWithLMHead(FSDPEngine):
             if pad_mode == DatasetPadMode.NO_PADDING:
                 input_ids_rmpad = input_ids.values().unsqueeze(0)  # (1, total_nnz)
                 position_ids_rmpad = position_ids.values().unsqueeze(0)  # (1, total_nnz)
+                if position_ids_rmpad.dim() == 3:
+                    position_ids_rmpad = position_ids_rmpad[0]
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 

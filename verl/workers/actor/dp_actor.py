@@ -125,6 +125,9 @@ class DataParallelPPOActor(BasePPOActor):
                         rearrange(position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), indices
                     ).transpose(0, 1)
 
+                if position_ids_rmpad.dim() == 3:
+                    position_ids_rmpad = position_ids_rmpad[0]
+
                 if "image_bound" in multi_modal_inputs:
                     from verl.utils.dataset.vision_utils import process_multi_modal_inputs_for_minicpmo
 

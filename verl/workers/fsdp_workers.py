@@ -1751,12 +1751,15 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                         rearrange(position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), indices
                     ).transpose(0, 1)
 
+                if position_ids_rmpad.dim() == 3:
+                    position_ids_rmpad = position_ids_rmpad[0]
+
                 # pad and slice the inputs if sp > 1
                 if self.ulysses_sequence_parallel_size > 1:
                     input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
                         input_ids_rmpad, position_ids_rmpad, sp_size=self.ulysses_sequence_parallel_size
                     )
-
+                
                 # only pass input_ids and position_ids to enable flash_attn_varlen
                 output = self.reward_module(
                     input_ids=input_ids_rmpad, attention_mask=None, position_ids=position_ids_rmpad, use_cache=False

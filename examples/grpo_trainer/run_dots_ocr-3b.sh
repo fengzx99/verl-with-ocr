@@ -15,10 +15,12 @@ python3 -m verl.trainer.main_ppo \
     data.max_response_length=32768 \
     data.filter_overlong_prompts=True \
     data.filter_overlong_prompts_workers=null \
+    data.dataloader_num_workers=16 \
     data.truncation='error' \
     data.return_raw_chat=True \
     data.return_multi_modal_inputs=True \
     data.image_key=images \
+    +ray_kwargs.ray_init.address=auto \
     actor_rollout_ref.model.path=$HF_MODEL_PATH \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
@@ -52,7 +54,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
     actor_rollout_ref.ref.fsdp_config.ulysses_sequence_parallel_size=2 \
     algorithm.use_kl_in_reward=False \
-    custom_reward_function.path=recipe/deepeyes/deepeyes.py \
+    custom_reward_function.path=recipe/deepeyes/ocr-reward.py \
     custom_reward_function.name=compute_score \
     trainer.critic_warmup=0 \
     trainer.logger='["console","tensorboard"]' \

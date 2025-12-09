@@ -84,6 +84,9 @@ class DataParallelPPOCritic(BasePPOCritic):
                         rearrange(position_ids.unsqueeze(-1), "b s ... -> (b s) ..."), indices
                     ).transpose(0, 1)
 
+                if position_ids_rmpad.dim() == 3:
+                    position_ids_rmpad = position_ids_rmpad[0]
+
                 # pad and slice the inputs if sp > 1
                 if self.ulysses_sequence_parallel_size > 1:
                     input_ids_rmpad, position_ids_rmpad, pad_size = ulysses_pad_and_slice_inputs(
