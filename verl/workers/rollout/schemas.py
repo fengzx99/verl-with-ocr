@@ -295,6 +295,10 @@ class AsyncRolloutRequest(BaseModel):
             return new_position_ids  # (3, seq_len)
         else:
             return compute_position_id_with_mask(attention_mask)  # (1, seq_len)
+        
+    def _update_input_ids(
+        self,
+        processing_class: PreTrainedTokenizer | PreTrainedTokenizerFast | ProcessorMixin,
         new_input_ids: torch.Tensor,
         attention_mask: bool,
         loss_mask: bool,

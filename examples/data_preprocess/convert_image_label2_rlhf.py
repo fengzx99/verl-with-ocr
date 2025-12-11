@@ -157,7 +157,8 @@ def main():
     if len(train_files) == 0:
         raise FileNotFoundError(f"No parquet files found under: {args.input_train}")
     train_ds = datasets.load_dataset("parquet", data_files=train_files)["train"]
-    
+    train_ds = train_ds.shuffle(seed=42)
+    train_ds = train_ds.filter(lambda x: x[args.image_column] is not None and x[args.label_column] is not None)
     if args.limit and args.limit > 0:
         train_ds = train_ds.select(range(min(len(train_ds), args.limit)))
     if args.input_test is not None:

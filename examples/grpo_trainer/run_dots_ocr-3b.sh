@@ -5,7 +5,7 @@ HF_MODEL_PATH=/iflytek/zxfeng/data-project/vlm/dots.ocr-models
 
 train_path=/iflytek/zxfeng/multimodal-project/chart2table/chiragtubakad-chart-to-table-mix/data
 test_path=/iflytek/zxfeng/multimodal-project/chart2table/chiragtubakad-chart-to-table-mix/data
-
+export TENSORBOARD_DIR=$HOME
 python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_files="$train_path" \
@@ -57,11 +57,12 @@ python3 -m verl.trainer.main_ppo \
     custom_reward_function.path=recipe/deepeyes/ocr-reward.py \
     custom_reward_function.name=compute_score \
     trainer.critic_warmup=0 \
+    trainer.default_local_dir=/iflytek/zxfeng/rl/verl/output \
     trainer.logger='["console","tensorboard"]' \
     trainer.project_name='verl_grpo_dots_ocr' \
     trainer.experiment_name='dots_ocr_3b_grpo_judge' \
     trainer.n_gpus_per_node=8 \
-    trainer.nnodes=1 \
+    trainer.nnodes=2 \
     trainer.save_freq=20 \
     trainer.test_freq=5 \
     trainer.log_val_generations=10 \
