@@ -35,7 +35,11 @@ def _extract_items(obj):
             v = obj.get(k)
             if isinstance(v, list):
                 return v
-        if set(map(str, obj.keys())) >= {"type", "text", "bbox"} or set(map(str, obj.keys())) >= {"category", "text", "bbox"}:
+        if set(map(str, obj.keys())) >= {"type", "text", "bbox"} or set(map(str, obj.keys())) >= {
+            "category",
+            "text",
+            "bbox",
+        }:
             return [obj]
     return None
 
@@ -122,43 +126,19 @@ def _html_table_to_markdown(s: str) -> str:
 
 
 def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_info=None) -> float:
-    pred_json = None
-    gt_json = None
     try:
-        pred_json = json.loads(solution_str)
+        pred_obj = json.loads(solution_str)
     except Exception:
-        pred_json = None
-    try:
-        gt_json = json.loads(ground_truth)
-    except Exception:
-        gt_json = None
-    items_pred = _extract_items(pred_json) if pred_json is not None else None
-    items_gt = _extract_items(gt_json) if gt_json is not None else None
-    pred_texts = []
-    if isinstance(items_pred, list):
-        for it in items_pred:
-            tname = _norm_type(_get_type(it))
-            if tname in {"footnote", "page header", "page footer"}:
-                continue
-            t = _get_text(it)
-            if "<table" in str(t).lower():
-                t = _html_table_to_markdown(t)
-            pred_texts.append(_norm_text(t))
-    else:
-        t = str(solution_str)
-        if "<table" in t.lower():
-            t = _html_table_to_markdown(t)
-        pred_texts.append(_norm_text(t))
-    gt_texts = []
-    if isinstance(items_gt, list):
-        for it in items_gt:
-            gt_texts.append(_norm_text(_get_text(it)))
-    else:
-        gt_texts.append(_norm_text(str(ground_truth)))
-    pred_all = "\n".join([s for s in pred_texts if s])
-    gt_all = "\n".join([s for s in gt_texts if s])
-    d = _lev_str(pred_all, gt_all)
-    mlen = max(len(pred_all), len(gt_all), 1)
+        pred_obj = None
+    if not isinstance(pred_obj, dict):
+        return -1.0
+    table_txt = pred_obj.get("table")
+    if not isinstance(table_txt, str):
+        return -1.0
+    pred_md = _norm_text(table_txt)
+    gt_md = _norm_text(str(ground_truth))
+    d = _lev_str(pred_md, gt_md)
+    mlen = max(len(pred_md), len(gt_md), 1)
     sim01 = max(0.0, 1.0 - d / mlen)
     reward = 2.0 * sim01 - 1.0
     return float(max(-1.0, min(1.0, reward)))

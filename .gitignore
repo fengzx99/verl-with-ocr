@@ -8,7 +8,11 @@
 **/*.tar.gz
 **/playground
 **/wandb
-
+**/debug_rollout
+**/debug_validation
+.triton/** 
+tensorboard_log/** 
+.config/**
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

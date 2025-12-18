@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import io
+import json
 import logging
 import os
 import random
 import re
-import json
 
 import requests
 from openai import OpenAI

@@ -1,6 +1,5 @@
 import json
 import re
-from collections import Counter
 
 
 def _norm_text(s: str) -> str:
@@ -67,7 +66,11 @@ def _extract_items(obj):
             v = obj.get(k)
             if isinstance(v, list):
                 return v
-        if set(map(str, obj.keys())) >= {"type", "text", "bbox"} or set(map(str, obj.keys())) >= {"category", "text", "bbox"}:
+        if set(map(str, obj.keys())) >= {"type", "text", "bbox"} or set(map(str, obj.keys())) >= {
+            "category",
+            "text",
+            "bbox",
+        }:
             return [obj]
     return None
 
@@ -127,7 +130,10 @@ def _is_valid_item(it) -> bool:
     if len(bbox) != 4:
         return False
     try:
-        float(bbox[0]); float(bbox[1]); float(bbox[2]); float(bbox[3])
+        float(bbox[0])
+        float(bbox[1])
+        float(bbox[2])
+        float(bbox[3])
     except Exception:
         return False
     return True
@@ -345,3 +351,267 @@ def compute_score(data_source: str, solution_str: str, ground_truth: str, extra_
                         pass
     final = weights["correctness"] * correctness_r + weights["format"] * format_r + weights["length"] * length_r
     return float(max(-1.0, min(1.0, final)))
+
+
+def _parse_md_table(md: str):
+    if not isinstance(md, str):
+        md = str(md)
+    lines = [ln.strip() for ln in md.splitlines() if ln.strip()]
+    rows = []
+    for ln in lines:
+        if not ln.startswith("|"):
+            continue
+        parts = [p.strip() for p in ln.split("|")]
+        if len(parts) <= 2:
+            continue
+        cells = parts[1:-1]
+        if all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+            continue
+        rows.append(cells)
+    header = rows[0] if len(rows) > 0 else []
+    body = rows[1:] if len(rows) > 1 else []
+    return header, body
+
+
+def _json_schema_score(pred_json: dict) -> float:
+    if not isinstance(pred_json, dict):
+        return 0.0
+    if "table" not in pred_json:
+        return 0.0
+    if not isinstance(pred_json["table"], str):
+        return 0.0
+    return 1.0
+
+
+def _ast_structure_score(pred_body, gt_body) -> float:
+    pr = len(pred_body)
+    gr = len(gt_body)
+    pc = max((len(r) for r in pred_body), default=0)
+    gc = max((len(r) for r in gt_body), default=0)
+    if gr == 0 or gc == 0 or pr == 0 or pc == 0:
+        return 0.0
+    rr = min(pr, gr) / max(pr, gr)
+    rc = min(pc, gc) / max(pc, gc)
+    return (rr + rc) / 2.0
+
+
+def _num_from_text(s: str):
+    if not isinstance(s, str):
+        s = str(s)
+    txt = s.strip()
+    m = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", txt)
+    vals = []
+    for it in m:
+        try:
+            vals.append(float(it))
+        except Exception:
+            pass
+    if "%" in txt and len(vals) > 0:
+        vals = [v / 100.0 for v in vals]
+    return vals
+
+
+def _align_rows_by_label(pred_body, gt_body, th: float = 0.6):
+    pairs = []
+    used_p = set()
+    used_g = set()
+    for gi, g in enumerate(gt_body):
+        g_label = _norm_text(g[0]) if len(g) > 0 else ""
+        best = (-1.0, -1)
+        for pi, p in enumerate(pred_body):
+            if pi in used_p:
+                continue
+            p_label = _norm_text(p[0]) if len(p) > 0 else ""
+            sim = _norm_sim_from_str(p_label, g_label)
+            if sim > best[0]:
+                best = (sim, pi)
+        if best[0] >= th and best[1] >= 0:
+            used_p.add(best[1])
+            used_g.add(gi)
+            pairs.append((best[1], gi, best[0]))
+    return pairs
+
+
+def _value_accuracy(pred_row, gt_row):
+    pv = []
+    gv = []
+    for c in pred_row[1:]:
+        pv += _num_from_text(c)
+    for c in gt_row[1:]:
+        gv += _num_from_text(c)
+    if len(pv) == 0 or len(gv) == 0:
+        return 0.0
+    n = min(len(pv), len(gv))
+    accs = []
+    for i in range(n):
+        a = gv[i]
+        b = pv[i]
+        denom = max(abs(a), 1e-8)
+        rel = abs(b - a) / denom
+        acc = max(0.0, 1.0 - min(1.0, rel))
+        accs.append(acc)
+    return sum(accs) / len(accs)
+
+
+def _content_scores(pred_body, gt_body):
+    pairs = _align_rows_by_label(pred_body, gt_body)
+    if len(pairs) == 0:
+        return {"em": 0.0, "fuzzy": 0.0, "value": 0.0, "kie": 0.0, "coverage": 0.0}
+    ems = []
+    fuzzys = []
+    vals = []
+    for pi, gi, sim in pairs:
+        pl = _norm_text(pred_body[pi][0]) if len(pred_body[pi]) > 0 else ""
+        gl = _norm_text(gt_body[gi][0]) if len(gt_body[gi]) > 0 else ""
+        ems.append(float(pl == gl))
+        fuzzys.append(sim)
+        vals.append(_value_accuracy(pred_body[pi], gt_body[gi]))
+    kie = sum(ems) / len(ems)
+    fuzzy = sum(fuzzys) / len(fuzzys)
+    value = sum(vals) / len(vals)
+    coverage = len(pairs) / max(len(gt_body), 1)
+    return {"em": kie, "fuzzy": fuzzy, "value": value, "kie": kie, "coverage": coverage}
+
+
+def _cer(a: str, b: str) -> float:
+    da = _norm_text(a)
+    db = _norm_text(b)
+    d = _lev_str(da, db)
+    return d / max(len(db), 1)
+
+
+def _agent_qa_score(gt_body, pred_body):
+    def first_value(row):
+        vals = _num_from_text(row[1]) if len(row) > 1 else []
+        return vals[0] if len(vals) > 0 else None
+    if len(gt_body) == 0 or len(pred_body) == 0:
+        return 0.0
+    gi_max = -1
+    gv_max = None
+    for i, r in enumerate(gt_body):
+        v = first_value(r)
+        if v is None:
+            continue
+        if gv_max is None or v > gv_max:
+            gv_max = v
+            gi_max = i
+    if gi_max < 0 or gv_max is None:
+        return 0.0
+    pairs = _align_rows_by_label(pred_body, gt_body)
+    ok1 = 0.0
+    for pi, gi, _ in pairs:
+        if gi == gi_max:
+            ok1 = 1.0
+            break
+    target_label = _norm_text(gt_body[0][0]) if len(gt_body[0]) > 0 else ""
+    ok2 = 0.0
+    for pi, gi, _ in pairs:
+        if _norm_text(gt_body[gi][0]) == target_label:
+            v = _value_accuracy(pred_body[pi], gt_body[gi])
+            if v > 0.9:
+                ok2 = 1.0
+            break
+    return 0.5 * ok1 + 0.5 * ok2
+
+
+def compute_score_table(data_source: str, solution_str: str, ground_truth: str, extra_info=None):
+    pred_json = None
+    try:
+        pred_json = json.loads(solution_str)
+    except Exception:
+        pred_json = None
+    if not isinstance(pred_json, dict):
+        return -1.0
+    schema_r = _json_schema_score(pred_json)
+    table_pred = pred_json.get("table")
+    header_p, body_p = _parse_md_table(table_pred if isinstance(table_pred, str) else "")
+    header_g, body_g = _parse_md_table(ground_truth if isinstance(ground_truth, str) else "")
+    ast_r = _ast_structure_score(body_p, body_g)
+    content = _content_scores(body_p, body_g)
+    cer_val = _cer(
+        table_pred if isinstance(table_pred, str) else "",
+        ground_truth if isinstance(ground_truth, str) else "",
+    )
+    cer_r = max(0.0, 1.0 - cer_val)
+    qa_r = _agent_qa_score(body_g, body_p)
+    weights = {
+        "schema": 0.15,
+        "ast": 0.15,
+        "kie": 0.1,
+        "fuzzy": 0.1,
+        "value": 0.3,
+        "coverage": 0.1,
+        "cer": 0.05,
+        "qa": 0.05,
+    }
+    if isinstance(extra_info, dict):
+        w = extra_info.get("table_reward_weights")
+        if isinstance(w, dict):
+            for k in list(weights.keys()):
+                if k in w:
+                    try:
+                        weights[k] = float(w[k])
+                    except Exception:
+                        pass
+    s = (
+        weights["schema"] * schema_r
+        + weights["ast"] * ast_r
+        + weights["kie"] * content["kie"]
+        + weights["fuzzy"] * content["fuzzy"]
+        + weights["value"] * content["value"]
+        + weights["coverage"] * content["coverage"]
+        + weights["cer"] * cer_r
+        + weights["qa"] * qa_r
+    )
+    s = max(-1.0, min(1.0, s))
+    return {
+        "score": float(s),
+        "schema": float(schema_r),
+        "ast": float(ast_r),
+        "kie": float(content["kie"]),
+        "fuzzy": float(content["fuzzy"]),
+        "value": float(content["value"]),
+        "coverage": float(content["coverage"]),
+        "cer": float(cer_val),
+        "qa": float(qa_r),
+    }
+
+
+if __name__ == "__main__":
+    import math
+    import sys
+    path = sys.argv[1] if len(sys.argv) > 1 else ""
+    if not path:
+        sys.exit(1)
+    stats = {
+        "score": [],
+        "schema": [],
+        "ast": [],
+        "kie": [],
+        "fuzzy": [],
+        "value": [],
+        "coverage": [],
+        "cer": [],
+        "qa": [],
+    }
+    with open(path, encoding="utf-8") as f:
+        for ln in f:
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            out = obj.get("output")
+            gt = obj.get("gts")
+            if not isinstance(out, str) or not isinstance(gt, str):
+                continue
+            res = compute_score_table("table", out, gt, extra_info=None)
+            if isinstance(res, dict):
+                for k in stats.keys():
+                    v = res.get(k)
+                    if isinstance(v, (int, float)) and not math.isnan(v):
+                        stats[k].append(float(v))
+    def _mean(xs):
+        if len(xs) == 0:
+            return 0.0
+        return sum(xs) / len(xs)
+    print(json.dumps({k: _mean(v) for k, v in stats.items()}, ensure_ascii=False))

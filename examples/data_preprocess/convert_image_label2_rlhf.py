@@ -1,30 +1,16 @@
 import argparse
-from cmd import PROMPT
 import json
+import math
 import os
+import urllib.request
 from io import BytesIO
 
 import datasets
 
 from verl.utils.hdfs_io import copy, makedirs
 
-PROMPT="""Please output the layout information from the PDF image, including each layout element's bbox, its category, and the corresponding text content within the bbox.
-
-1. Bbox format: [x1, y1, x2, y2]
-
-2. Layout Categories: The possible categories are ['Caption', 'Footnote', 'Formula', 'List-item', 'Page-footer', 'Page-header', 'Picture', 'Section-header', 'Table', 'Text', 'Title'].
-
-3. Text Extraction & Formatting Rules:
-    - Picture: For the 'Picture' category, the text field should be omitted.
-    - Formula: Format its text as LaTeX.
-    - Table: Format its text as HTML.
-    - All Others (Text, Title, etc.): Format their text as Markdown.
-
-4. Constraints:
-    - The output text must be the original text from the image, with no translation.
-    - All layout elements must be sorted according to human reading order.
-
-5. Final Output: The entire output must be a single JSON object.
+PROMPT="""把图片中的图表转为markdown的表格格式。
+输出为json格式，key为"table"，value为markdown格式的表格字符串。
 """
 
 def _to_json_string(x):
@@ -44,40 +30,172 @@ def _to_json_string(x):
 
 
 def _to_image_dicts(x, image_root=None):
+    def _limit_tokens_size(w, h, patch_size=14, merge_size=2, max_tokens=12000):
+        if w <= 0 or h <= 0:
+            return w, h
+        target = max_tokens * (patch_size * merge_size) * (patch_size * merge_size)
+        area = w * h
+        if area > target:
+            s = math.sqrt(target / area)
+        else:
+            s = 1.0
+        nw = max(1, int(round(w * s)))
+        nh = max(1, int(round(h * s)))
+        for _ in range(8):
+            gh = math.ceil(nh / patch_size)
+            gw = math.ceil(nw / patch_size)
+            tokens = (gh // merge_size) * (gw // merge_size)
+            if tokens <= max_tokens:
+                break
+            nw = max(patch_size, int(nw * 0.98))
+            nh = max(patch_size, int(nh * 0.98))
+        return nw, nh
+
+    def _encode_image_bytes(img):
+        from PIL import Image
+
+        if not isinstance(img, Image.Image):
+            return None
+        img = img.convert("RGB")
+        nw, nh = _limit_tokens_size(img.width, img.height)
+        if img.width != nw or img.height != nh:
+            img = img.resize((nw, nh), Image.BICUBIC)
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        return {"bytes": buf.getvalue()}
+
+    def _open_local(path):
+        from PIL import Image
+
+        try:
+            with Image.open(path) as im:
+                return im.copy()
+        except Exception:
+            return None
+
+    def _open_url(url, timeout=10):
+        from PIL import Image
+
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "verl"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read()
+            return Image.open(BytesIO(data))
+        except Exception:
+            return None
+
     def _one(v):
         if v is None:
             return None
         if isinstance(v, (bytes, bytearray, memoryview)):
-            return {"bytes": bytes(v)}
+            try:
+                from PIL import Image
+
+                img = Image.open(BytesIO(bytes(v)))
+                return _encode_image_bytes(img)
+            except Exception:
+                try:
+                    return {"bytes": bytes(v)}
+                except Exception:
+                    return None
         if isinstance(v, str):
             s = v.strip()
             if s.startswith("http://") or s.startswith("https://") or s.startswith("file://"):
+                if s.startswith("file://"):
+                    p = s[7:]
+                    img = _open_local(p)
+                    if img is not None:
+                        enc = _encode_image_bytes(img)
+                        if enc is not None:
+                            return enc
+                else:
+                    img = _open_url(s)
+                    if img is not None:
+                        enc = _encode_image_bytes(img)
+                        if enc is not None:
+                            return enc
                 return {"image": s}
             p = s
             if image_root and not os.path.isabs(p):
                 p = os.path.join(image_root, p)
             p = os.path.abspath(p)
+            img = _open_local(p)
+            if img is not None:
+                enc = _encode_image_bytes(img)
+                if enc is not None:
+                    return enc
             return {"image": "file://" + p}
         if isinstance(v, dict):
             if "bytes" in v or "image" in v:
+                if "bytes" in v:
+                    try:
+                        from PIL import Image
+
+                        img = Image.open(BytesIO(v["bytes"]))
+                        enc = _encode_image_bytes(img)
+                        if enc is not None:
+                            return enc
+                    except Exception:
+                        return {"bytes": v["bytes"]}
+                iv = v.get("image")
+                if isinstance(iv, str):
+                    s = iv.strip()
+                    if s.startswith("http://") or s.startswith("https://") or s.startswith("file://"):
+                        if s.startswith("file://"):
+                            p = s[7:]
+                            img = _open_local(p)
+                            if img is not None:
+                                enc = _encode_image_bytes(img)
+                                if enc is not None:
+                                    return enc
+                        else:
+                            img = _open_url(s)
+                            if img is not None:
+                                enc = _encode_image_bytes(img)
+                                if enc is not None:
+                                    return enc
+                        return {"image": s}
                 return v
             if "path" in v:
                 p = v["path"]
                 p = str(p)
                 if p.startswith("http://") or p.startswith("https://") or p.startswith("file://"):
+                    if p.startswith("file://"):
+                        img = _open_local(p[7:])
+                        if img is not None:
+                            enc = _encode_image_bytes(img)
+                            if enc is not None:
+                                return enc
+                    else:
+                        img = _open_url(p)
+                        if img is not None:
+                            enc = _encode_image_bytes(img)
+                            if enc is not None:
+                                return enc
                     return {"image": p}
                 if image_root and not os.path.isabs(p):
                     p = os.path.join(image_root, p)
                 p = os.path.abspath(p)
+                img = _open_local(p)
+                if img is not None:
+                    enc = _encode_image_bytes(img)
+                    if enc is not None:
+                        return enc
                 return {"image": "file://" + p}
             if "url" in v:
-                return {"image": v["url"]}
+                url = str(v["url"])
+                img = _open_url(url)
+                if img is not None:
+                    enc = _encode_image_bytes(img)
+                    if enc is not None:
+                        return enc
+                return {"image": url}
         try:
             from PIL import Image
             if isinstance(v, Image.Image):
-                buf = BytesIO()
-                v.save(buf, format="PNG")
-                return {"bytes": buf.getvalue()}
+                enc = _encode_image_bytes(v)
+                if enc is not None:
+                    return enc
         except Exception:
             pass
         try:
@@ -124,7 +242,7 @@ def main():
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--hdfs_dir", type=str, default=None)
     parser.add_argument("--image_column", type=str, default="image")
-    parser.add_argument("--label_column", type=str, default="label")
+    parser.add_argument("--label_column", type=str, default="text")
     parser.add_argument("--data_source", type=str, default="dots_ocr")
     parser.add_argument(
         "--instruction",

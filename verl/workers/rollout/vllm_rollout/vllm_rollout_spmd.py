@@ -252,6 +252,12 @@ class vLLMRollout(BaseRollout):
             **engine_kwargs,
         )
 
+        try:
+            model = self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner.model
+            _monkey_patch_compute_logits(model, len(tokenizer))
+        except Exception:
+            pass
+
         kwargs = dict(
             n=1,
             logprobs=0,  # can be set to 0 and let actor to recompute
@@ -270,6 +276,8 @@ class vLLMRollout(BaseRollout):
         self.sampling_params = SamplingParams(**kwargs)
 
         self.pad_token_id = tokenizer.pad_token_id
+        if self.pad_token_id is None:
+            raise AssertionError("pad_token_id must be set in tokenizer")
 
     @contextmanager
     def update_sampling_params(self, **kwargs):
@@ -347,6 +355,10 @@ class vLLMRollout(BaseRollout):
                 )
 
             input_data["prompt_token_ids"] = list(input_data["prompt_token_ids"])
+            if len(input_data["prompt_token_ids"]) == 0:
+                raise AssertionError("prompt_token_ids is empty")
+            if not all(isinstance(t, int) for t in input_data["prompt_token_ids"]):
+                raise AssertionError("prompt_token_ids must contain int token ids")
 
         do_sample = prompts.meta_info.get("do_sample", True)
         is_validate = prompts.meta_info.get("validate", False)
@@ -379,12 +391,34 @@ class vLLMRollout(BaseRollout):
 
         # users can customize different sampling_params at different run
         with self.update_sampling_params(**kwargs):
-            outputs = self.inference_engine.generate(
-                prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                sampling_params=self.sampling_params,
-                lora_request=lora_requests,
-                use_tqdm=False,
-            )
+            assert (
+                getattr(self.sampling_params, "max_tokens", None) == self.config.response_length
+            ), "max_tokens mismatch"
+            assert getattr(self.sampling_params, "detokenize", None) is False, "detokenize must be False"
+            assert getattr(self.sampling_params, "n", None) == 1, "n must be 1"
+            try:
+                outputs = self.inference_engine.generate(
+                    prompts=vllm_inputs,  # because we have already convert it to prompt token id
+                    sampling_params=self.sampling_params,
+                    lora_request=lora_requests,
+                    use_tqdm=False,
+                )
+            except Exception as e:
+                raise AssertionError(f"vLLM generate failed: {type(e).__name__}: {e}") from e
+            if len(outputs) != len(vllm_inputs):
+                print(
+                    f"vLLM outputs/inputs length mismatch: outputs={len(outputs)}, inputs={len(vllm_inputs)}"
+                )
+                print(f"vllm_inputs={vllm_inputs}")
+                keep_n = min(len(outputs), len(vllm_inputs))
+                outputs = outputs[:keep_n]
+                idx = idx[:keep_n]
+                attention_mask = attention_mask[:keep_n]
+                position_ids = position_ids[:keep_n]
+                batch_size = keep_n
+                for k, v in list(non_tensor_batch.items()):
+                    if isinstance(v, np.ndarray):
+                        non_tensor_batch[k] = v[:keep_n]
 
             # TODO(sgm): disable logprob when recompute_log_prob is enable
             # if n = 1: (bs, response_length) ; if n > 1: (bs * n, response_length)
@@ -392,27 +426,46 @@ class vLLMRollout(BaseRollout):
             response = []
             rollout_log_probs = []
             for output in outputs:
+                assert len(output.outputs) > 0, "vLLM returned empty outputs list"
                 for sample_id in range(len(output.outputs)):
                     response_ids = output.outputs[sample_id].token_ids
+                    if response_ids is None or len(response_ids) == 0:
+                        raise AssertionError("vLLM returned empty token_ids in output")
                     response.append(response_ids)
                     if self.config.calculate_log_probs:
                         curr_log_prob = []
                         for i, logprob in enumerate(output.outputs[sample_id].logprobs):
+                            if response_ids[i] not in logprob:
+                                raise AssertionError("logprob does not contain the generated token id")
                             curr_log_prob.append(logprob[response_ids[i]].logprob)
                         rollout_log_probs.append(curr_log_prob)
 
-            response = pad_2d_list_to_length(response, self.pad_token_id, max_length=self.config.response_length).to(
-                idx.device
-            )
-            if self.config.calculate_log_probs:
-                rollout_log_probs = pad_2d_list_to_length(
-                    rollout_log_probs, -1, max_length=self.config.response_length
+            if len(response) == 0:
+                response = torch.full(
+                    (0, self.config.response_length), self.pad_token_id, device=idx.device, dtype=torch.long
+                )
+                if self.config.calculate_log_probs:
+                    rollout_log_probs = torch.full(
+                        (0, self.config.response_length), -1, device=idx.device, dtype=torch.float32
+                    )
+            else:
+                response = pad_2d_list_to_length(
+                    response, self.pad_token_id, max_length=self.config.response_length
                 ).to(idx.device)
-                rollout_log_probs = rollout_log_probs.to(torch.float32)
+            if self.config.calculate_log_probs:
+                if isinstance(rollout_log_probs, torch.Tensor):
+                    rollout_log_probs = rollout_log_probs.to(torch.float32)
+                else:
+                    rollout_log_probs = pad_2d_list_to_length(
+                        rollout_log_probs, -1, max_length=self.config.response_length
+                    ).to(idx.device)
+                    rollout_log_probs = rollout_log_probs.to(torch.float32)
 
             seq = torch.cat([idx, response], dim=-1)
 
         response_length = response.size(1)
+        if response_length == 0:
+            raise AssertionError("response length is zero after vLLM generation")
         delta_position_id = torch.arange(1, response_length + 1, device=position_ids.device)
         delta_position_id = delta_position_id.unsqueeze(0).expand(batch_size, -1)
         if position_ids.dim() == 3:  # qwen2vl mrope (batch size, 4, seq len)
@@ -499,13 +552,15 @@ class vLLMRollout(BaseRollout):
 def _monkey_patch_compute_logits(model, vocab_size: int):
     original_compute_logits = model.compute_logits
 
-    def compute_logits(
-        self,
-        *args,
-        **kwargs,
-    ) -> torch.Tensor:
+    def compute_logits(self, *args, **kwargs) -> torch.Tensor:
         logits = original_compute_logits(*args, **kwargs)
-        logits[..., vocab_size:] = float("-inf")
+        last_dim = logits.shape[-1]
+        if last_dim < vocab_size:
+            raise AssertionError(f"logits last_dim {last_dim} smaller than vocab_size {vocab_size}")
+        if last_dim > vocab_size:
+            logits[..., vocab_size:] = float("-inf")
+        if not torch.isfinite(logits).all():
+            logits = torch.nan_to_num(logits, nan=float("-inf"), posinf=float("inf"), neginf=float("-inf"))
         return logits
 
     model.compute_logits = MethodType(compute_logits, model)
