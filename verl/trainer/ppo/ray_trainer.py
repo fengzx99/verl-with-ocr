@@ -1156,9 +1156,15 @@ class RayPPOTrainer:
                             reward_tensor, reward_extra_infos_dict = ray.get(future_reward)
                         batch.batch["token_level_scores"] = reward_tensor
 
+                        # if reward_extra_infos_dict:
+                        #     batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
-
+                            for _key in ("score", "iou_val", "hit_val", "box_acc"):
+                                if _key in reward_extra_infos_dict and len(reward_extra_infos_dict[_key]) > 0:
+                                    _arr = np.array(reward_extra_infos_dict[_key], dtype=np.float32)
+                                    metrics[f"reward/{_key}/mean"] = float(np.mean(_arr)) 
+                                    
                         # compute rewards. apply_kl_penalty if available
                         if self.config.algorithm.use_kl_in_reward:
                             batch, kl_metrics = apply_kl_penalty(
